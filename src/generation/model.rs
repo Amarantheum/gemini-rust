@@ -117,6 +117,10 @@ pub struct UsageMetadata {
     /// Detailed cache token information (batch API)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_tokens_details: Option<Vec<PromptTokenDetails>>,
+    /// The service tier that served the request (`standard`, `flex`, ...).
+    /// Kept as a string so a tier this crate doesn't know yet still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 /// Details about prompt tokens by modality
@@ -437,6 +441,9 @@ pub struct GenerateContentRequest {
     /// The cached content to use
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
+    /// The service tier to request (`flex`, `priority`, ...). Omitted = Standard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 /// Thinking level for Gemini 3 series models

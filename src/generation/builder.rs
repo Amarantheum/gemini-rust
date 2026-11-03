@@ -25,6 +25,7 @@ pub struct ContentBuilder {
     tool_config: Option<ToolConfig>,
     system_instruction: Option<Content>,
     cached_content: Option<String>,
+    service_tier: Option<String>,
 }
 
 impl ContentBuilder {
@@ -39,6 +40,7 @@ impl ContentBuilder {
             tool_config: None,
             system_instruction: None,
             cached_content: None,
+            service_tier: None,
         }
     }
 
@@ -165,6 +167,12 @@ impl ContentBuilder {
         let content = message.content.clone();
         let role = content.role.clone().unwrap_or(message.role);
         self.contents.push(content.with_role(role));
+        self
+    }
+
+    /// Requests a service tier such as `"flex"`. Omitting it runs on Standard.
+    pub fn with_service_tier(mut self, tier: impl Into<String>) -> Self {
+        self.service_tier = Some(tier.into());
         self
     }
 
@@ -449,6 +457,7 @@ impl ContentBuilder {
             tool_config: self.tool_config,
             system_instruction: self.system_instruction,
             cached_content: self.cached_content,
+            service_tier: self.service_tier,
         }
     }
 
