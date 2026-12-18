@@ -121,6 +121,27 @@ pub struct UsageMetadata {
     /// Kept as a string so a tier this crate doesn't know yet still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Vertex AI's account of how the request was served (`ON_DEMAND`,
+    /// `ON_DEMAND_FLEX`, `ON_DEMAND_PRIORITY`, `PROVISIONED_THROUGHPUT`).
+    /// The Vertex client also maps it onto `service_tier`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_type: Option<String>,
+}
+
+impl UsageMetadata {
+    /// Fill `service_tier` from Vertex's `traffic_type` when the response
+    /// carried no tier of its own, so callers read one field on both backends.
+    pub fn tier_from_traffic_type(&mut self) {
+        if self.service_tier.is_some() {
+            return;
+        }
+        self.service_tier = match self.traffic_type.as_deref() {
+            Some("ON_DEMAND_FLEX") => Some("flex".to_string()),
+            Some("ON_DEMAND_PRIORITY") => Some("priority".to_string()),
+            Some("ON_DEMAND") => Some("standard".to_string()),
+            _ => None,
+        };
+    }
 }
 
 /// Details about prompt tokens by modality

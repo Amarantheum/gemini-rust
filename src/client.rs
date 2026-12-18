@@ -455,6 +455,21 @@ impl GeminiClient {
         url: Url,
         body: &Req,
     ) -> Result<Res, Error> {
+        self.post_json_with_headers(url, body, &[]).await
+    }
+
+    async fn post_json_with_headers<Req: serde::Serialize, Res: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+        body: &Req,
+        extra_headers: &[(&'static str, &'static str)],
+    ) -> Result<Res, Error> {
+        let with_headers = |mut r: RequestBuilder| {
+            for (name, value) in extra_headers {
+                r = r.header(*name, *value);
+            }
+            r
+        };
         // Serialize to JSON
         let json_bytes = serde_json::to_vec(body).unwrap_or_default();
         let original_size = json_bytes.len();
@@ -474,7 +489,7 @@ impl GeminiClient {
             );
 
             self.perform_request(
-                |c| c.post(url)
+                |c| with_headers(c.post(url))
                     .header("Content-Encoding", "gzip")
                     .header("Content-Type", "application/json")
                     .body(compressed_bytes),
@@ -489,10 +504,30 @@ impl GeminiClient {
             );
 
             self.perform_request(
-                |c| c.post(url).json(body),
+                |c| with_headers(c.post(url)).json(body),
                 async |r| r.json().await.context(DecodeResponseSnafu),
             )
             .await
+        }
+    }
+
+    /// Vertex selects Flex with request headers rather than the Gemini API's
+    /// `serviceTier` body field: move a requested tier into headers (and out
+    /// of the body, which Vertex does not define). Gemini API: unchanged.
+    fn vertex_tier_headers(&self, request: &mut GenerateContentRequest) -> &'static [(&'static str, &'static str)] {
+        if self.vertex.is_none() {
+            return &[];
+        }
+        match request.service_tier.take().as_deref() {
+            Some("flex") => &[
+                ("X-Vertex-AI-LLM-Request-Type", "shared"),
+                ("X-Vertex-AI-LLM-Shared-Request-Type", "flex"),
+            ],
+            Some("priority") => &[
+                ("X-Vertex-AI-LLM-Request-Type", "shared"),
+                ("X-Vertex-AI-LLM-Shared-Request-Type", "priority"),
+            ],
+            _ => &[],
         }
     }
 
@@ -511,10 +546,14 @@ impl GeminiClient {
     ), ret(level = Level::TRACE), err)]
     pub(crate) async fn generate_content_raw(
         &self,
-        request: GenerateContentRequest,
+        mut request: GenerateContentRequest,
     ) -> Result<GenerationResponse, Error> {
         let url = self.build_url("generateContent")?;
-        let response: GenerationResponse = self.post_json(url, &request).await?;
+        let headers = self.vertex_tier_headers(&mut request);
+        let mut response: GenerationResponse = self.post_json_with_headers(url, &request, headers).await?;
+        if let Some(usage) = response.usage_metadata.as_mut() {
+            usage.tier_from_traffic_type();
+        }
 
         // Record usage metadata
         if let Some(usage) = &response.usage_metadata {
@@ -542,8 +581,15 @@ impl GeminiClient {
     ), err)]
     pub(crate) async fn generate_content_stream(
         &self,
-        request: GenerateContentRequest,
+        mut request: GenerateContentRequest,
     ) -> Result<GenerationStream, Error> {
+        let tier_headers = self.vertex_tier_headers(&mut request);
+        let with_headers = |mut r: RequestBuilder| {
+            for (name, value) in tier_headers {
+                r = r.header(*name, *value);
+            }
+            r
+        };
         let mut url = self.build_url("streamGenerateContent")?;
         url.query_pairs_mut().append_pair("alt", "sse");
 
@@ -566,7 +612,7 @@ impl GeminiClient {
             );
 
             self.perform_request(
-                |c| c.post(url)
+                |c| with_headers(c.post(url))
                     .header("Content-Encoding", "gzip")
                     .header("Content-Type", "application/json")
                     .body(compressed_bytes),
@@ -581,7 +627,7 @@ impl GeminiClient {
             );
 
             self.perform_request(
-                |c| c.post(url).json(&request),
+                |c| with_headers(c.post(url)).json(&request),
                 async |r| Ok(r.bytes_stream()),
             )
             .await?
@@ -592,8 +638,12 @@ impl GeminiClient {
                 .eventsource()
                 .map(|event| event.context(BadPartSnafu))
                 .and_then(|event| async move {
-                    serde_json::from_str::<GenerationResponse>(&event.data)
-                        .context(DeserializeSnafu)
+                    let mut response = serde_json::from_str::<GenerationResponse>(&event.data)
+                        .context(DeserializeSnafu)?;
+                    if let Some(usage) = response.usage_metadata.as_mut() {
+                        usage.tier_from_traffic_type();
+                    }
+                    Ok(response)
                 }),
         ))
     }
@@ -1638,6 +1688,50 @@ mod vertex_tests {
             c.build_cache_url(Some("projects/123/locations/global/cachedContents/abc")).unwrap().as_str(),
             "https://aiplatform.googleapis.com/v1/projects/123/locations/global/cachedContents/abc"
         );
+    }
+
+    fn request_with_tier(tier: Option<&str>) -> GenerateContentRequest {
+        let mut request: GenerateContentRequest =
+            serde_json::from_value(serde_json::json!({"contents": []})).unwrap();
+        request.service_tier = tier.map(str::to_string);
+        request
+    }
+
+    #[test]
+    fn vertex_moves_flex_from_the_body_into_headers() {
+        let c = vertex_client("gemini-x");
+        let mut flex = request_with_tier(Some("flex"));
+        let headers = c.vertex_tier_headers(&mut flex);
+        assert!(headers.contains(&("X-Vertex-AI-LLM-Shared-Request-Type", "flex")));
+        assert!(headers.contains(&("X-Vertex-AI-LLM-Request-Type", "shared")));
+        assert_eq!(flex.service_tier, None, "Vertex does not define a serviceTier body field");
+        let mut standard = request_with_tier(None);
+        assert!(c.vertex_tier_headers(&mut standard).is_empty());
+    }
+
+    #[test]
+    fn gemini_api_keeps_flex_in_the_body() {
+        let c = GeminiClient::with_base_url(ClientBuilder::default(), "k", Model::Custom("models/x".into()), DEFAULT_BASE_URL.clone()).unwrap();
+        let mut flex = request_with_tier(Some("flex"));
+        assert!(c.vertex_tier_headers(&mut flex).is_empty());
+        assert_eq!(flex.service_tier.as_deref(), Some("flex"));
+    }
+
+    #[test]
+    fn vertex_traffic_type_becomes_the_served_tier() {
+        let mut usage: crate::UsageMetadata =
+            serde_json::from_value(serde_json::json!({"trafficType": "ON_DEMAND_FLEX"})).unwrap();
+        usage.tier_from_traffic_type();
+        assert_eq!(usage.service_tier.as_deref(), Some("flex"));
+        let mut usage: crate::UsageMetadata =
+            serde_json::from_value(serde_json::json!({"trafficType": "ON_DEMAND"})).unwrap();
+        usage.tier_from_traffic_type();
+        assert_eq!(usage.service_tier.as_deref(), Some("standard"));
+        // A tier the response reported itself wins.
+        let mut usage: crate::UsageMetadata =
+            serde_json::from_value(serde_json::json!({"serviceTier": "flex", "trafficType": "ON_DEMAND"})).unwrap();
+        usage.tier_from_traffic_type();
+        assert_eq!(usage.service_tier.as_deref(), Some("flex"));
     }
 
     #[test]
