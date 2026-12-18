@@ -73,6 +73,9 @@ pub use client::Error as ClientError;
 pub use client::Gemini;
 /// Builder for creating a new Gemini client
 pub use client::GeminiBuilder;
+
+/// Vertex AI addressing and bearer-token auth
+pub use client::{TokenProvider, VertexLocation};
 /// Type alias for streaming generation responses
 pub use client::GenerationStream;
 /// Available Gemini models

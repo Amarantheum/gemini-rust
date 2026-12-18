@@ -187,6 +187,62 @@ pub enum Error {
     InvalidResourceName {
         name: String,
     },
+
+    #[snafu(display("failed to obtain an access token: {message}"))]
+    Auth {
+        message: String,
+    },
+}
+
+/// Supplies OAuth2 access tokens for bearer-authenticated backends (Vertex AI).
+///
+/// Implementations are expected to cache and refresh tokens themselves; the
+/// client asks for a token on every request.
+#[async_trait::async_trait]
+pub trait TokenProvider: Send + Sync + fmt::Debug {
+    async fn token(&self) -> Result<String, String>;
+}
+
+/// Addressing for the Vertex AI backend: requests go to
+/// `{root}/projects/{project}/locations/{location}/publishers/google/models/{model}`
+/// and cached contents live under `projects/{project}/locations/{location}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexLocation {
+    pub project: String,
+    pub location: String,
+}
+
+impl VertexLocation {
+    /// `projects/{project}/locations/{location}`
+    pub fn parent(&self) -> String {
+        format!("projects/{}/locations/{}", self.project, self.location)
+    }
+
+    /// Default API root for this location, e.g. `https://aiplatform.googleapis.com/v1/`
+    /// for `global` and `https://us-central1-aiplatform.googleapis.com/v1/` otherwise.
+    pub fn default_root(&self, api_version: &str) -> Url {
+        let host = if self.location == "global" {
+            "aiplatform.googleapis.com".to_string()
+        } else {
+            format!("{}-aiplatform.googleapis.com", self.location)
+        };
+        Url::parse(&format!("https://{host}/{api_version}/"))
+            .expect("project/location must be URL-safe")
+    }
+
+    /// Full Vertex resource name for a model given in any of the Gemini API
+    /// (`models/x`, `x`) or Vertex (`publishers/google/models/x`,
+    /// `projects/.../models/x`) spellings.
+    pub fn model_resource(&self, model: &str) -> String {
+        if model.starts_with("projects/") {
+            return model.to_string();
+        }
+        if model.starts_with("publishers/") {
+            return format!("{}/{model}", self.parent());
+        }
+        let bare = model.strip_prefix("models/").unwrap_or(model);
+        format!("{}/publishers/google/models/{bare}", self.parent())
+    }
 }
 
 /// Internal client for making requests to the Gemini API
@@ -195,6 +251,10 @@ pub struct GeminiClient {
     http_client: Client,
     pub model: Model,
     base_url: Url,
+    /// Bearer-token auth (Vertex). `None` means the API key header is used.
+    token_provider: Option<Arc<dyn TokenProvider>>,
+    /// Set when talking to Vertex AI rather than the Gemini Developer API.
+    vertex: Option<VertexLocation>,
 }
 
 impl GeminiClient {
@@ -219,7 +279,36 @@ impl GeminiClient {
             http_client,
             model: model.into(),
             base_url,
+            token_provider: None,
+            vertex: None,
         })
+    }
+
+    /// Create a client for Vertex AI: bearer-token auth (no API key header),
+    /// `base_url` is the API root (e.g. `https://aiplatform.googleapis.com/v1/`)
+    /// and the model is rewritten to its full Vertex resource name.
+    fn vertex<M: Into<Model>>(
+        client_builder: ClientBuilder,
+        model: M,
+        base_url: Url,
+        location: VertexLocation,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Result<Self, Error> {
+        let http_client = client_builder.build().expect("all parameters must be valid");
+        let model: Model = model.into();
+        let model = Model::Custom(location.model_resource(model.as_str()));
+        Ok(Self {
+            http_client,
+            model,
+            base_url,
+            token_provider: Some(token_provider),
+            vertex: Some(location),
+        })
+    }
+
+    /// The Vertex location this client addresses, if it is a Vertex client.
+    pub fn vertex_location(&self) -> Option<&VertexLocation> {
+        self.vertex.as_ref()
     }
 
     /// Check the response status code and return an error if it is not successful
@@ -326,7 +415,14 @@ impl GeminiClient {
         builder: B,
         deserializer: D,
     ) -> Result<T, Error> {
-        let request = builder(&self.http_client);
+        let mut request = builder(&self.http_client);
+        if let Some(provider) = &self.token_provider {
+            let token = provider
+                .token()
+                .await
+                .map_err(|message| Error::Auth { message })?;
+            request = request.bearer_auth(token);
+        }
         tracing::debug!("request built successfully");
         let response = request.send().await.context(PerformRequestNewSnafu)?;
         tracing::debug!("response received successfully");
@@ -872,15 +968,25 @@ impl GeminiClient {
 
     /// Build a URL for cache operations
     fn build_cache_url(&self, name: Option<&str>) -> Result<Url, Error> {
+        // Vertex cached contents are location-scoped
+        // (`projects/{p}/locations/{l}/cachedContents/{id}`) and Vertex returns
+        // full resource names, which resolve against the API root as-is.
+        let collection = match &self.vertex {
+            Some(location) => format!("{}/cachedContents", location.parent()),
+            None => "cachedContents".to_string(),
+        };
         let suffix = name
             .map(|n| {
-                if n.starts_with("cachedContents/") {
+                if n.starts_with("cachedContents/") && self.vertex.is_none() {
+                    n.to_string()
+                } else if n.starts_with("projects/") {
                     n.to_string()
                 } else {
-                    format!("cachedContents/{n}")
+                    let id = n.strip_prefix("cachedContents/").unwrap_or(n);
+                    format!("{collection}/{id}")
                 }
             })
-            .unwrap_or_else(|| "cachedContents".to_string());
+            .unwrap_or(collection);
         self.build_url_with_suffix(&suffix)
     }
 
@@ -1169,6 +1275,7 @@ pub struct GeminiBuilder {
     model: Model,
     client_builder: ClientBuilder,
     base_url: Url,
+    vertex: Option<(VertexLocation, Arc<dyn TokenProvider>)>,
 }
 
 impl GeminiBuilder {
@@ -1179,6 +1286,21 @@ impl GeminiBuilder {
             model: Model::default(),
             client_builder: ClientBuilder::default(),
             base_url: DEFAULT_BASE_URL.clone(),
+            vertex: None,
+        }
+    }
+
+    /// A builder for Vertex AI in `location` (`global` or a region), using
+    /// `token_provider` for bearer auth. The base URL defaults to the
+    /// location's `v1` root; override it with [`Self::with_base_url`] (it must
+    /// be the API root, e.g. `https://aiplatform.googleapis.com/v1beta1/`).
+    pub fn vertex(location: VertexLocation, token_provider: Arc<dyn TokenProvider>) -> Self {
+        Self {
+            key: String::new(),
+            model: Model::default(),
+            client_builder: ClientBuilder::default(),
+            base_url: location.default_root("v1"),
+            vertex: Some((location, token_provider)),
         }
     }
 
@@ -1202,13 +1324,23 @@ impl GeminiBuilder {
 
     /// Builds the `Gemini` client.
     pub fn build(self) -> Result<Gemini, Error> {
-        Ok(Gemini {
-            client: Arc::new(GeminiClient::with_base_url(
+        let client = match self.vertex {
+            Some((location, provider)) => GeminiClient::vertex(
+                self.client_builder,
+                self.model,
+                self.base_url,
+                location,
+                provider,
+            )?,
+            None => GeminiClient::with_base_url(
                 self.client_builder,
                 self.key,
                 self.model,
                 self.base_url,
-            )?),
+            )?,
+        };
+        Ok(Gemini {
+            client: Arc::new(client),
         })
     }
 }
@@ -1433,5 +1565,86 @@ impl Gemini {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod vertex_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct FixedToken;
+
+    #[async_trait::async_trait]
+    impl TokenProvider for FixedToken {
+        async fn token(&self) -> Result<String, String> {
+            Ok("t".to_string())
+        }
+    }
+
+    fn location() -> VertexLocation {
+        VertexLocation { project: "p".into(), location: "global".into() }
+    }
+
+    fn vertex_client(model: &str) -> GeminiClient {
+        let loc = location();
+        GeminiClient::vertex(
+            ClientBuilder::default(),
+            Model::Custom(model.to_string()),
+            loc.default_root("v1"),
+            loc,
+            Arc::new(FixedToken),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn model_spellings_resolve_to_one_vertex_resource() {
+        let loc = location();
+        let full = "projects/p/locations/global/publishers/google/models/gemini-x";
+        for m in ["gemini-x", "models/gemini-x", "publishers/google/models/gemini-x", full] {
+            assert_eq!(loc.model_resource(m), full, "{m}");
+        }
+    }
+
+    #[test]
+    fn regional_and_global_roots() {
+        assert_eq!(location().default_root("v1").as_str(), "https://aiplatform.googleapis.com/v1/");
+        let regional = VertexLocation { project: "p".into(), location: "us-central1".into() };
+        assert_eq!(
+            regional.default_root("v1beta1").as_str(),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/"
+        );
+    }
+
+    #[test]
+    fn vertex_generate_url_uses_the_full_model_path() {
+        let c = vertex_client("models/gemini-x");
+        assert_eq!(
+            c.build_url("generateContent").unwrap().as_str(),
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-x:generateContent"
+        );
+    }
+
+    #[test]
+    fn vertex_cache_urls_are_location_scoped() {
+        let c = vertex_client("gemini-x");
+        let root = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/cachedContents";
+        assert_eq!(c.build_cache_url(None).unwrap().as_str(), root);
+        assert_eq!(c.build_cache_url(Some("abc")).unwrap().as_str(), format!("{root}/abc"));
+        assert_eq!(c.build_cache_url(Some("cachedContents/abc")).unwrap().as_str(), format!("{root}/abc"));
+        // Vertex returns names under the project NUMBER; they are used as-is.
+        assert_eq!(
+            c.build_cache_url(Some("projects/123/locations/global/cachedContents/abc")).unwrap().as_str(),
+            "https://aiplatform.googleapis.com/v1/projects/123/locations/global/cachedContents/abc"
+        );
+    }
+
+    #[test]
+    fn gemini_api_cache_urls_are_unchanged() {
+        let c = GeminiClient::with_base_url(ClientBuilder::default(), "k", Model::Custom("models/x".into()), DEFAULT_BASE_URL.clone()).unwrap();
+        assert_eq!(c.build_cache_url(Some("abc")).unwrap().as_str(), "https://generativelanguage.googleapis.com/v1beta/cachedContents/abc");
+        assert_eq!(c.build_cache_url(Some("cachedContents/abc")).unwrap().as_str(), "https://generativelanguage.googleapis.com/v1beta/cachedContents/abc");
+        assert!(c.vertex_location().is_none());
     }
 }
